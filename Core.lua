@@ -186,6 +186,7 @@ local RepaintAll   -- defined with the UI kit
 
 function RC:ApplySettings()
 	if round and round.phase == 0 then round.stakes = self:RollCap() end
+	self:UpdateChatEvents()   -- the broadcast channel may have changed
 	if LDBIcon then
 		if db.profile.minimap.hide then LDBIcon:Hide("HiLoCasino") else LDBIcon:Show("HiLoCasino") end
 	end
@@ -218,11 +219,27 @@ end
 -- WoW Forever names contain a space ("Pytte Soulreaper"), chat senders may
 -- carry it as a hyphen, and cross-realm names add "-Realm". Entrants are keyed
 -- by a normalized form (hyphens as spaces, single-spaced, lower case).
+-- Both are kept per name: history and sync passes normalize the players of
+-- every stored round (thousands), and the string work then runs once per name.
+local displayNames, nameKeys = {}, {}
+
 local function DisplayName(name)
-	return (name:gsub("%-", " "):gsub("%s+", " "):gsub("^ ", ""):gsub(" $", ""))
+	local d = displayNames[name]
+	if not d then
+		d = name:gsub("%-", " "):gsub("%s+", " "):gsub("^ ", ""):gsub(" $", "")
+		displayNames[name] = d
+	end
+	return d
 end
 
-local function NameKey(name) return DisplayName(name):lower() end
+local function NameKey(name)
+	local k = nameKeys[name]
+	if not k then
+		k = DisplayName(name):lower()
+		nameKeys[name] = k
+	end
+	return k
+end
 
 -- Exact match first, then one that differs only by a trailing realm.
 local function FindEntrantKey(name)
@@ -318,15 +335,30 @@ local function Rounds()
 	return db.global.rounds
 end
 
-local function InPeriod(rec, period)
-	if period == "all" then return true end
-	if rec.legacy then return false end          -- imported pre-2.2 totals: all time only
-	local t = rec.t or 0
-	if period == "session" then return t >= sessionStart end
-	if period == "today" then return date("%Y%m%d", t) == date("%Y%m%d") end
-	if period == "week" then return t >= time() - 7 * DAY end
-	if period == "month" then return t >= time() - 30 * DAY end
-	return true
+local function Always() return true end
+
+-- A test for "is this round in the period?". The bounds are worked out once
+-- per pass, so filtering thousands of rounds makes no date strings.
+local function PeriodTest(period)
+	if period == "all" then return Always end
+	local from, to, now = -math.huge, math.huge, time()
+	if period == "session" then
+		from = sessionStart
+	elseif period == "today" then
+		-- no isdst: each midnight gets its own daylight-saving offset, not now's
+		local d = date("*t", now)
+		from = time({ year = d.year, month = d.month, day = d.day, hour = 0 })
+		to = time({ year = d.year, month = d.month, day = d.day + 1, hour = 0 })
+	elseif period == "week" then
+		from = now - 7 * DAY
+	elseif period == "month" then
+		from = now - 30 * DAY
+	end
+	return function(rec)
+		if rec.legacy then return false end          -- imported pre-2.2 totals: all time only
+		local t = rec.t or 0
+		return t >= from and t < to
+	end
 end
 
 function RC:PeriodName(period) return PERIOD_LABEL[period] or PERIOD_LABEL.session end
@@ -335,9 +367,23 @@ local function NoRounds(self, period)
 	self:Print("No rounds recorded for " .. self:PeriodName(period) .. ".")
 end
 
+-- Drops the oldest rounds over MAX_ROUNDS (never the imported totals) in one
+-- pass over the list, however many arrived at once.
 local function TrimRounds()
 	local rounds = Rounds()
-	while #rounds > MAX_ROUNDS do table.remove(rounds, rounds[1].legacy and 2 or 1) end   -- keep imported totals
+	local n = #rounds
+	local drop, kept = n - MAX_ROUNDS, 0
+	if drop <= 0 then return end
+	for i = 1, n do
+		local rec = rounds[i]
+		if drop > 0 and not rec.legacy then
+			drop = drop - 1
+		else
+			kept = kept + 1
+			rounds[kept] = rec
+		end
+	end
+	for i = n, kept + 1, -1 do rounds[i] = nil end
 end
 
 function RC:RecordRound(rec)
@@ -350,10 +396,12 @@ end
 -- What each player won (+) or lost (-) in a round. Every loser pays every winner
 -- the announced amount: "A, B owes C 5g each" = C gets 10g, "A owes B, C 5g each"
 -- = A pays 10g. Worked out from losers / winners so rounds saved earlier (which
--- counted tied rounds only once) come out right too.
-local function RoundDeltas(rec)
+-- counted tied rounds only once) come out right too. into: a table to clear and
+-- reuse, so a pass over every round doesn't make a new one per round.
+local function RoundDeltas(rec, into)
 	if rec.legacy or not rec.each or not rec.losers or not rec.winners then return rec.deltas or {} end
-	local d = {}
+	local d = into or {}
+	if into then wipe(into) end
 	for _, n in ipairs(rec.losers) do d[n] = (d[n] or 0) - rec.each * #rec.winners end
 	for _, n in ipairs(rec.winners) do d[n] = (d[n] or 0) + rec.each * #rec.losers end
 	return d
@@ -361,8 +409,9 @@ end
 
 -- Per-player overview for a period (best net first) plus period totals.
 function RC:Aggregate(period)
-	local players, order = {}, {}
+	local players, order, scratch = {}, {}, {}
 	local totals = { rounds = 0, ties = 0, moved = 0 }
+	local inPeriod = PeriodTest(period)
 	local function P(name)
 		local key = NameKey(name)
 		if not players[key] then
@@ -372,7 +421,7 @@ function RC:Aggregate(period)
 		return players[key]
 	end
 	for _, rec in ipairs(Rounds()) do
-		if InPeriod(rec, period) then
+		if inPeriod(rec) then
 			if not rec.legacy then
 				totals.rounds = totals.rounds + 1
 				if rec.tie then totals.ties = totals.ties + 1 end
@@ -381,7 +430,7 @@ function RC:Aggregate(period)
 					totals.biggest = rec
 				end
 			end
-			for name, d in pairs(RoundDeltas(rec)) do
+			for name, d in pairs(RoundDeltas(rec, scratch)) do
 				local p = P(name)
 				p.net = p.net + d
 				if not rec.legacy and d > 0 then
@@ -480,13 +529,13 @@ function RC:DeleteRound(rec)
 end
 
 function RC:CountPeriod(period)
-	local n = 0
-	for _, rec in ipairs(Rounds()) do if InPeriod(rec, period) then n = n + 1 end end
+	local n, inPeriod = 0, PeriodTest(period)
+	for _, rec in ipairs(Rounds()) do if inPeriod(rec) then n = n + 1 end end
 	return n
 end
 
 function RC:ClearPeriod(period)
-	local removed = RemoveRounds(function(r) return InPeriod(r, period) end)
+	local removed = RemoveRounds(PeriodTest(period))
 	self:Print(format("Deleted %d %s (%s).", removed, Plural(removed, "round", "rounds"), self:PeriodName(period)))
 	self:RefreshHistory()
 end
@@ -537,6 +586,7 @@ end
 function RC:ResetRound()
 	local old = round
 	round = NewRound(self:RollCap())
+	self:UpdateChatEvents()
 	if old and old.id and old.phase > 0 then self:SendEnd(old) end
 	missed.entries, missed.rolls = 0, 0
 	personalEntered, personalRolled = false, false
@@ -585,6 +635,7 @@ function RC:NextPhase()
 		return   -- rolling: the round ends with the last roll
 	end
 	round.phase = p + 1
+	self:UpdateChatEvents()
 	self:QueueState()
 	self:UpdateActionList()
 	self:RefreshControls()
@@ -929,7 +980,7 @@ local function ScrollList(card, top, width, step)
 	end)
 	local empty = Text(card, 12, "muted", false, "CENTER")
 	empty:SetPoint("CENTER", scroll, "CENTER")
-	return child, empty
+	return child, empty, scroll
 end
 
 -- Pooled, striped list rows; build(row) adds the row's own parts once.
@@ -953,6 +1004,67 @@ end
 
 local function HidePool(pool, from)
 	for i = from, #pool do pool[i]:Hide() end
+end
+
+-- A scroll list for long lists (History keeps up to MAX_ROUNDS rounds). It only
+-- has rows for what fits in view and fills them in as it scrolls; a row of
+-- frames per item would be thousands to build, re-text and repaint.
+-- Item i's row sits where a row-per-item list would put it, so the list looks
+-- and scrolls the same. Item i always takes slot (i - 1) % slots + 1, so a row
+-- that stays in view keeps its item (and a half-clicked delete) while scrolling.
+-- list:Set(items) shows a list; build(row) adds a row's parts once;
+-- bind(row, item, i) fills it in.
+local function VirtualList(card, top, width, h, step, build, bind)
+	local child, empty, scroll = ScrollList(card, top, width, step)
+	local list = { rows = {}, items = {}, child = child }
+	function list:Draw()
+		local rows, items = self.rows, self.items
+		local view, offset = scroll:GetHeight(), scroll:GetVerticalScroll()
+		local slots = floor(view / h) + 2   -- rows in view, counting one cut off at each end
+		if slots ~= self.slots then
+			self.slots = slots
+			for _, row in pairs(rows) do row.index = nil; row:Hide() end
+		end
+		local first = floor(offset / h) + 1
+		local last = min(#items, floor((offset + view) / h) + 1)
+		for s = 1, slots do
+			local i = first + (s - first) % slots
+			local row = rows[s]
+			if i <= last then
+				if not row then
+					row = CreateFrame("Frame", nil, child)
+					row:SetHeight(h)
+					row:SetPoint("RIGHT", child, "RIGHT")
+					row.stripe = row:CreateTexture(nil, "BACKGROUND")
+					row.stripe:SetAllPoints()
+					build(row)
+					rows[s] = row
+				end
+				if row.index ~= i or row.item ~= items[i] then
+					row.index, row.item = i, items[i]
+					row:SetPoint("TOPLEFT", 0, -(i - 1) * h)
+					local fg = Theme().fg
+					row.stripe:SetColorTexture(fg.r, fg.g, fg.b, i % 2 == 0 and 0.025 or 0)
+					bind(row, items[i], i)
+				end
+				row:Show()
+			elseif row then
+				row:Hide()
+			end
+		end
+	end
+	-- New items: every row is filled in again (theme, texts, a half-clicked delete).
+	function list:Set(items)
+		self.items = items
+		for _, row in pairs(self.rows) do row.index = nil end
+		child:SetHeight(max(1, #items * h))
+		self:Draw()
+	end
+	local function Draw() list:Draw() end
+	scroll:HookScript("OnMouseWheel", Draw)
+	scroll:SetScript("OnVerticalScroll", Draw)
+	scroll:SetScript("OnSizeChanged", Draw)   -- the view's height is known once laid out
+	return list, empty
 end
 
 local function RankText(row)
@@ -1134,18 +1246,21 @@ local function BuildActionRow(row)
 	row:SetScript("OnLeave", function() GameTooltip:Hide() end)
 end
 
+local function ByRoll(a, b)   -- highest roll first, then by name
+	if a.roll ~= b.roll then return a.roll > b.roll end
+	return a.name < b.name
+end
+
 function RC:UpdateActionList()
 	local ui = self.ui
 	if not ui or not ui.frame:IsShown() then return end
-	local T, list = Theme(), {}
+	local T, list = Theme(), ui.list
+	wipe(list)
 	local view = self:ViewedRemote()
 	local entrants, highs, lows = round.entrants, round.highTyers, round.lowTyers
 	if view then entrants, highs, lows = view.entrants, view.highs, view.lows end
 	for _, v in pairs(entrants) do list[#list + 1] = v end
-	table.sort(list, function(a, b)   -- highest roll first, then by name
-		if a.roll ~= b.roll then return a.roll > b.roll end
-		return a.name < b.name
-	end)
+	table.sort(list, ByRoll)
 
 	for i, v in ipairs(list) do
 		local row = PoolRow(ui.rows, ui.listChild, i, ROW_H, BuildActionRow)
@@ -1201,7 +1316,7 @@ end
 
 function RC:BuildWindow()
 	if self.ui then return end
-	local ui = { rows = {} }
+	local ui = { rows = {}, list = {} }
 	self.ui = ui
 	local f = Window("HiLoCasinoWindow", WIN_W, WIN_H, "window", "Hi-Lo", "Casino", function(w) w:SetPoint("CENTER") end)
 	ui.frame, ui.subtitle, ui.potNote = f, f.subtitle, f.footRight
@@ -1331,8 +1446,9 @@ local function RoundTooltip(row)
 	GameTooltip:AddLine(date("%A %d %B  %H:%M", rec.t), 1, 1, 1)
 	GameTooltip:AddLine(format("Stakes %s  (1-%d, %d : 1)", Gold((rec.cap or 0) / (rec.ratio or 1)), rec.cap or 0, rec.ratio or 1), 0.7, 0.7, 0.7)
 	if rec.host and not RC:IsMine(rec) then GameTooltip:AddLine("Hosted by " .. rec.host, 0.7, 0.7, 0.7) end
+	local deltas = RoundDeltas(rec)
 	for _, pl in ipairs(rec.players or {}) do
-		local d = RoundDeltas(rec)[pl.n] or 0
+		local d = deltas[pl.n] or 0
 		local c = d > 0 and WIN_RGB or d < 0 and LOSE_RGB or { r = 0.9, g = 0.9, b = 0.9 }
 		GameTooltip:AddDoubleLine(pl.n, tostring(pl.r), c.r, c.g, c.b, c.r, c.g, c.b)
 	end
@@ -1369,10 +1485,37 @@ local function ResultText(T, rec)
 		.. Hex(WIN_RGB) .. concat(rec.winners or {}, ", ") .. "|r" .. (Each(rec) and Hex(T.muted) .. " each|r" or "")
 end
 
+local function BindLeaderRow(row, p, i)
+	local T, c = Theme(), row.cols
+	row.rank:SetText(i .. ".")
+	row.name:SetText(p.name)
+	c.net:SetText(Gold(p.net, true))
+	c.rounds:SetText(p.rounds > 0 and tostring(p.rounds) or "-")
+	c.wl:SetText(p.rounds > 0 and format("%d / %d", p.wins, p.losses) or "-")
+	c.best:SetText(p.best > 0 and Gold(p.best, true) or "-")
+	c.worst:SetText(p.worst < 0 and Gold(p.worst, true) or "-")
+	SetRGB(c.net, NetColor(T, p.net))
+	SetRGB(c.rounds, T.fg)
+	SetRGB(c.wl, T.muted)
+	SetRGB(c.best, p.best > 0 and WIN_RGB or T.muted)
+	SetRGB(c.worst, p.worst < 0 and LOSE_RGB or T.muted)
+end
+
+local function BindLogRow(row, rec)
+	local T = Theme()
+	row.rec, row.del.armed = rec, nil
+	row.del:SetText("x")
+	row.when:SetText(rec.legacy and "-" or date("%d %b  %H:%M", rec.t))
+	row.result:SetText(ResultText(T, rec))
+	row.amount:SetText((rec.legacy or rec.tie) and "-" or Gold(rec.each))
+	SetRGB(row.amount, (rec.legacy or rec.tie) and T.muted or T.accent)
+	row.post:SetShown(not rec.legacy)
+end
+
 function RC:RefreshHistory()
 	local h = self.hist
 	if not h or not h.frame:IsShown() then return end
-	local T, period = Theme(), db.profile.histPeriod
+	local period = db.profile.histPeriod
 	local order, totals = self:Aggregate(period)
 
 	h.periodDrop:Refresh()
@@ -1383,43 +1526,14 @@ function RC:RefreshHistory()
 		totals.rounds, Plural(totals.rounds, "round", "rounds"), totals.ties, Plural(totals.ties, "tie", "ties"),
 		Gold(totals.moved)))
 	h.lbCount:SetText(#order > 0 and format("%d %s", #order, Plural(#order, "player", "players")) or "")
-
-	for i, p in ipairs(order) do
-		local row = PoolRow(h.lbRows, h.lbChild, i, LOG_ROW, BuildLeaderRow)
-		local c = row.cols
-		row.rank:SetText(i .. ".")
-		row.name:SetText(p.name)
-		c.net:SetText(Gold(p.net, true))
-		c.rounds:SetText(p.rounds > 0 and tostring(p.rounds) or "-")
-		c.wl:SetText(p.rounds > 0 and format("%d / %d", p.wins, p.losses) or "-")
-		c.best:SetText(p.best > 0 and Gold(p.best, true) or "-")
-		c.worst:SetText(p.worst < 0 and Gold(p.worst, true) or "-")
-		SetRGB(c.net, NetColor(T, p.net))
-		SetRGB(c.rounds, T.fg)
-		SetRGB(c.wl, T.muted)
-		SetRGB(c.best, p.best > 0 and WIN_RGB or T.muted)
-		SetRGB(c.worst, p.worst < 0 and LOSE_RGB or T.muted)
-	end
-	HidePool(h.lbRows, #order + 1)
-	h.lbChild:SetHeight(max(1, #order * LOG_ROW))
+	h.lb:Set(order)
 	h.lbEmpty:SetShown(#order == 0)
 
-	local all, recs = Rounds(), {}
+	local all, recs, inPeriod = Rounds(), {}, PeriodTest(period)
 	for i = #all, 1, -1 do   -- newest first
-		if InPeriod(all[i], period) then recs[#recs + 1] = all[i] end
+		if inPeriod(all[i]) then recs[#recs + 1] = all[i] end
 	end
-	for i, rec in ipairs(recs) do
-		local row = PoolRow(h.logRows, h.logChild, i, LOG_ROW, BuildLogRow)
-		row.rec, row.del.armed = rec, nil
-		row.del:SetText("x")
-		row.when:SetText(rec.legacy and "-" or date("%d %b  %H:%M", rec.t))
-		row.result:SetText(ResultText(T, rec))
-		row.amount:SetText((rec.legacy or rec.tie) and "-" or Gold(rec.each))
-		SetRGB(row.amount, (rec.legacy or rec.tie) and T.muted or T.accent)
-		row.post:SetShown(not rec.legacy)
-	end
-	HidePool(h.logRows, #recs + 1)
-	h.logChild:SetHeight(max(1, #recs * LOG_ROW))
+	h.log:Set(recs)
 	h.logEmpty:SetShown(#recs == 0)
 	h.logCount:SetText(#recs > 0 and format("%d %s", #recs, Plural(#recs, "round", "rounds")) or "")
 	h.clearBtn.armed = nil
@@ -1429,7 +1543,7 @@ end
 
 function RC:BuildHistory()
 	if self.hist then return end
-	local h = { lbRows = {}, logRows = {} }
+	local h = {}
 	self.hist = h
 	local f = Window("HiLoCasinoHistory", HIST_W, HIST_H, "historyWindow", "Casino", "History", function(w)
 		if RC.ui and RC.ui.frame:IsShown() then w:SetPoint("TOPLEFT", RC.ui.frame, "TOPRIGHT", 6, 0) else w:SetPoint("CENTER") end
@@ -1461,7 +1575,7 @@ function RC:BuildHistory()
 		fs:SetWidth(col.w)
 		fs:SetText(col.title)
 	end
-	h.lbChild, h.lbEmpty = ScrollList(lb, headY - 16, HIST_INNER, LOG_ROW * 3)
+	h.lb, h.lbEmpty = VirtualList(lb, headY - 16, HIST_INNER, LOG_ROW, LOG_ROW * 3, BuildLeaderRow, BindLeaderRow)
 	h.lbEmpty:SetText("No rounds in this period yet.")
 
 	-- Round log
@@ -1480,7 +1594,7 @@ function RC:BuildHistory()
 	h.logCount = log.note
 	log.note:ClearAllPoints()
 	log.note:SetPoint("RIGHT", newSession, "LEFT", -10, 0)
-	h.logChild, h.logEmpty = ScrollList(log, -CARD_TITLE, HIST_INNER, LOG_ROW * 3)
+	h.log, h.logEmpty = VirtualList(log, -CARD_TITLE, HIST_INNER, LOG_ROW, LOG_ROW * 3, BuildLogRow, BindLogRow)
 	h.logEmpty:SetText("No rounds in this period yet.")
 
 	f:SetScript("OnShow", function()
@@ -1651,6 +1765,27 @@ function RC:Chat_SYSTEM(_, text)
 	elseif text ~= nil then missed.rolls = missed.rolls + 1 end
 end
 
+-- Chat is only listened to while a round can use it: the broadcast channel's
+-- events while entries are open, system messages (rolls) while rolling. Outside
+-- a round, busy Say, Trade or Guild chat never reaches the addon. Call it
+-- whenever the round's phase or the broadcast channel changes.
+local listening = {}
+function RC:UpdateChatEvents()
+	local entries = round and round.acceptEntries and db.profile.chatMethod
+	local rolls = round and round.acceptRolls
+	for method, events in pairs(CHAT_EVENTS) do
+		local want = (method == "SYSTEM" and rolls) or method == entries
+		for _, event in ipairs(events) do
+			if want and not listening[event] then
+				self:RegisterEvent(event, "Chat_" .. method)
+			elseif not want and listening[event] then
+				self:UnregisterEvent(event)
+			end
+			listening[event] = want or nil
+		end
+	end
+end
+
 -- After combat: ask everyone who typed the enter word to type it again, and tell
 -- the host (only) who still has to roll - asking for re-rolls would let someone
 -- who rolled low in combat roll again.
@@ -1710,7 +1845,20 @@ local function SameName(a, b)
 	return a == b or a:sub(1, #b + 1) == b .. " " or b:sub(1, #a + 1) == a .. " "
 end
 
-function RC:IsMine(rec) return not rec.host or SameName(rec.host, Me()) end
+-- Asked for every stored round when syncing, so the answer is kept per host
+-- name (for the name you're playing).
+local mineByHost, mineFor = {}, nil
+function RC:IsMine(rec)
+	if not rec.host then return true end
+	local me = Me()
+	if me ~= mineFor then mineByHost, mineFor = {}, me end
+	local mine = mineByHost[rec.host]
+	if mine == nil then
+		mine = SameName(rec.host, me)
+		mineByHost[rec.host] = mine
+	end
+	return mine
+end
 
 local function GroupDist()
 	if IsInRaid and IsInRaid() then return "RAID" end
@@ -2165,9 +2313,7 @@ function RC:OnInitialize()
 end
 
 function RC:OnEnable()
-	for method, events in pairs(CHAT_EVENTS) do
-		for _, event in ipairs(events) do self:RegisterEvent(event, "Chat_" .. method) end
-	end
+	self:UpdateChatEvents()
 	self:StartSharing()
 	self:RegisterEvent("PLAYER_REGEN_DISABLED", function()
 		if round.phase == 1 or round.phase == 2 then
